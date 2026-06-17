@@ -1,0 +1,1731 @@
+---
+title: "EVI and FIDs"
+author: "Leela Channer"
+date: "2026-06-15"
+output: html_document
+---
+
+*Note: technically this should be run with cleaning \~ FID + warthogs, and then FID \~ distance first, followed by warthogs \~ EVI x distance x season, but anyway it's the other way round.*
+
+# Load packages
+
+```{r load packages}
+
+library(rgee)
+library(sf)
+library(terra)
+library(tidyverse)
+library(stars)
+library(future)
+library(rlang)
+library(geojsonio)
+library(reticulate)
+library(glmmTMB)
+library(lme4)
+library(patchwork) 
+
+
+```
+
+# Load Earth Engine
+
+```{r load Earth Engine, eval=FALSE, include=FALSE}
+# on first use
+# reticulate::py_install("earthengine-api", pip = TRUE)
+
+reticulate::py_require(c("earthengine-api"))
+ee_Initialize(drive = TRUE)
+
+# need to allow access to the Google Earth Engine
+ee_Authenticate() # redo as authentication expires
+# ee_Initialize(project = 'mweya-evi', drive = TRUE)
+
+# ee_clean_user_credentials() # if it's playing up
+# ee$Authenticate(auth_mode='notebook') # if still crashing, try this
+
+```
+
+# Mweya coordinates
+
+```{r Mweya coordinates}
+
+mweya_coords <- data.frame(
+  lon = c(29.922, 30.002, 29.987, 29.967, 29.955, 29.928, 29.904, 29.907, 29.888, 29.869, 29.922),
+  lat = c(-0.129, -0.155, -0.172, -0.171, -0.188, -0.178, -0.185, -0.197, -0.209, -0.203, -0.129))
+
+```
+
+## Mweya coordinates to spatial object
+
+```{r coordinates to spatial object}
+
+# converts the coordinates to spatial object
+aoi_sf <- mweya_coords %>%
+  st_as_sf(coords = c("lon", "lat"), crs = 4326) %>% # make sure this CRS is correct for the area
+  st_combine() %>%
+  st_cast("POLYGON")
+
+# convert to GEE geometry
+aoi_ee <- sf_as_ee(aoi_sf)
+
+# visualize area - really important to look before you do any downloading
+plot(aoi_sf, main = "Study Area: Mweya Peninsula")
+
+# add the coordinates as labels to the map, to make sure they're all in the right place
+text(
+  mweya_coords$lon,
+  mweya_coords$lat,
+  labels = paste0(
+    round(mweya_coords$lon, 3), ", ",
+    round(mweya_coords$lat, 3)
+  ),
+  pos = 4,     # position of text (4 = right of point)
+  cex = 0.7,   # text size
+  col = "red")
+
+# add points to the map as well
+points(
+  mweya_coords$lon,
+  mweya_coords$lat,
+  pch = 16,
+  col = "red")
+
+# define analysis periods for when you want the EVI data
+start_date_2025 <- "2025-05-01" 
+end_date_2025 <- "2025-06-30" 
+
+start_date_2026 <- "2026-01-01" 
+end_date_2026 <- "2026-02-12" 
+
+start_date_march_2026 <- "2026-02-25" 
+end_date_march_2026 <- "2026-03-18" 
+
+```
+
+# Enhanced Vegetation Index
+
+*Using Copernicus Sentinel-2.*
+
+## 2025 wet season EVI
+
+```{r obtain EVI data 2025 wet season}
+
+# obtain the EVI data
+sentinel_evi_2025 <- ee$ImageCollection("COPERNICUS/S2_SR_HARMONIZED")$
+  filterDate(start_date_2025, end_date_2025)$
+  filterBounds(aoi_ee)$
+  filter(ee$Filter$lt("CLOUDY_PIXEL_PERCENTAGE", 20))$
+  map(function(img) {
+    nir  <- img$select("B8")$divide(10000)
+    red  <- img$select("B4")$divide(10000)
+    blue <- img$select("B2")$divide(10000)
+    
+    evi <- img$expression(
+      "2.5 * ((NIR - RED) / (NIR + 6 * RED - 7.5 * BLUE + 1))",
+      list(NIR = nir, RED = red, BLUE = blue))$rename("EVI")
+    
+    return(img$addBands(evi))
+  })$
+  select("EVI")
+
+# testing the above worked 
+print(sentinel_evi_2025) # should return image collection
+sentinel_evi_2025$size()$getInfo() # show number of images being used
+
+# calculate temporal statistics
+sentinel_evi_mean_2025 <- sentinel_evi_2025$mean()$clip(aoi_ee)
+sentinel_evi_max_2025 <- sentinel_evi_2025$max()$clip(aoi_ee)
+sentinel_evi_min_2025 <- sentinel_evi_2025$min()$clip(aoi_ee)
+sentinel_evi_std_2025 <- sentinel_evi_2025$reduce(ee$Reducer$stdDev())$clip(aoi_ee)
+
+# can test this worked by looking at a map
+Map$centerObject(aoi_ee, zoom = 12)
+Map$addLayer(sentinel_evi_mean_2025, 
+             visParams = list(min = 0, max = 1, palette = c('red', 'yellow', 'green')),
+             name = "Mean EVI")
+
+```
+
+### Export data to Google Drive
+
+```{r export to Google Drive}
+
+# export to Google Drive
+# mean
+task_2025 <- ee_image_to_drive(
+  image = sentinel_evi_mean_2025,
+  description = "sentinel_evi_mean_mweya_2025",
+  folder = "EarthEngine_Downloads",  # creates a folder in my Google Drive
+  region = aoi_ee,
+  scale = 10, # this is the resolution, make sure it matches Sentinel (10) vs MODIS (250)
+  fileFormat = "GeoTIFF",
+  maxPixels = 1e9)
+
+task_2025$start() # start the task
+
+# max
+task2_2025 <- ee_image_to_drive(
+  image = sentinel_evi_max_2025,
+  description = "sentinel_evi_max_mweya_2025",
+  folder = "EarthEngine_Downloads",  
+  region = aoi_ee,
+  scale = 10,
+  fileFormat = "GeoTIFF",
+  maxPixels = 1e9)
+
+task2_2025$start()
+
+# min
+task3_2025 <- ee_image_to_drive(
+  image = sentinel_evi_min_2025,
+  description = "sentinel_evi_min_mweya_2025",
+  folder = "EarthEngine_Downloads", 
+  region = aoi_ee,
+  scale = 10,
+  fileFormat = "GeoTIFF",
+  maxPixels = 1e9)
+
+task3_2025$start()
+
+# sd
+task4_2025 <- ee_image_to_drive(
+  image = sentinel_evi_std_2025,
+  description = "sentinel_evi_std_mweya_2025",
+  folder = "EarthEngine_Downloads", 
+  region = aoi_ee,
+  scale = 10,
+  fileFormat = "GeoTIFF",
+  maxPixels = 1e9)
+
+task4_2025$start()
+
+# check status (run this periodically)
+task_2025$status() 
+task2_2025$status()
+task3_2025$status()
+task4_2025$status()
+
+```
+
+### Download EVI files for 2025, save to R, visualise
+
+```{r download 2025 EVI files}
+
+# download the files which were sent to google drive
+# then upload to R
+sentinel_evi_mean_rast_2025 <- rast("C:/Users/kinyonga/Desktop/Leela/EVI/sentinel data 2025/sentinel_evi_mean_mweya_2025.tif")
+sentinel_evi_max_rast_2025 <- rast("C:/Users/kinyonga/Desktop/Leela/EVI/sentinel data 2025/sentinel_evi_max_mweya_2025.tif")
+sentinel_evi_min_rast_2025 <- rast("C:/Users/kinyonga/Desktop/Leela/EVI/sentinel data 2025/sentinel_evi_min_mweya_2025.tif")
+sentinel_evi_std_rast_2025 <- rast("C:/Users/kinyonga/Desktop/Leela/EVI/sentinel data 2025/sentinel_evi_std_mweya_2025.tif")
+
+# save to R
+writeRaster(sentinel_evi_mean_rast_2025, "sentinel_evi_mean_2025.tif", overwrite = TRUE)
+writeRaster(sentinel_evi_max_rast_2025, "sentinel_evi_max_2025.tif", overwrite = TRUE)
+writeRaster(sentinel_evi_min_rast_2025, "sentinel_evi_min_2025.tif", overwrite = TRUE)
+writeRaster(sentinel_evi_std_rast_2025, "sentinel_evi_std_2025.tif", overwrite = TRUE)
+
+# visualise
+par(mfrow = c(2, 2))
+plot(sentinel_evi_mean_rast_2025, main = "Mean EVI", col = hcl.colors(100, "Greens"))
+plot(sentinel_evi_max_rast_2025, main = "Max EVI", col = hcl.colors(100, "Greens"))
+plot(sentinel_evi_min_rast_2025, main = "Min EVI", col = hcl.colors(100, "Greens"))
+plot(sentinel_evi_std_rast_2025, main = "Std Dev EVI", col = hcl.colors(100, "Greens"))
+
+```
+
+## 2026 dry season EVI
+
+```{r obtain EVI 2026 dry season}
+
+# obtain the EVI data
+sentinel_evi_2026 <- ee$ImageCollection("COPERNICUS/S2_SR_HARMONIZED")$
+  filterDate(start_date_2026, end_date_2026)$
+  filterBounds(aoi_ee)$
+  filter(ee$Filter$lt("CLOUDY_PIXEL_PERCENTAGE", 20))$
+  map(function(img) {
+    nir  <- img$select("B8")$divide(10000)
+    red  <- img$select("B4")$divide(10000)
+    blue <- img$select("B2")$divide(10000)
+    
+    evi <- img$expression(
+      "2.5 * ((NIR - RED) / (NIR + 6 * RED - 7.5 * BLUE + 1))",
+      list(NIR = nir, RED = red, BLUE = blue))$rename("EVI")
+    
+    return(img$addBands(evi))
+  })$
+  select("EVI")
+
+# testing it worked
+print(sentinel_evi_2025)
+sentinel_evi_2025$size()$getInfo()
+
+# calculate temporal statistics
+sentinel_evi_mean_2026 <- sentinel_evi_2026$mean()$clip(aoi_ee)
+sentinel_evi_max_2026 <- sentinel_evi_2026$max()$clip(aoi_ee)
+sentinel_evi_min_2026 <- sentinel_evi_2026$min()$clip(aoi_ee)
+sentinel_evi_std_2026 <- sentinel_evi_2026$reduce(ee$Reducer$stdDev())$clip(aoi_ee)
+
+# can test this worked by looking at a map
+Map$centerObject(aoi_ee, zoom = 12)
+Map$addLayer(sentinel_evi_mean_2026, 
+             visParams = list(min = 0, max = 1, palette = c('red', 'yellow', 'green')),
+             name = "Mean EVI")
+
+```
+
+### Export data to Google Drive
+
+```{r export to Google Drive}
+# export to your Google Drive
+# mean
+task_2026 <- ee_image_to_drive(
+  image = sentinel_evi_mean_2026,
+  description = "sentinel_evi_mean_mweya_2026",
+  folder = "EarthEngine_Downloads",  # creates a folder in my Google Drive
+  region = aoi_ee,
+  scale = 10,
+  fileFormat = "GeoTIFF",
+  maxPixels = 1e9)
+
+task_2026$start() # start the task
+
+# max
+task2_2026 <- ee_image_to_drive(
+  image = sentinel_evi_max_2026,
+  description = "sentinel_evi_max_mweya_2026",
+  folder = "EarthEngine_Downloads",  
+  region = aoi_ee,
+  scale = 10,
+  fileFormat = "GeoTIFF",
+  maxPixels = 1e9)
+
+task2_2026$start()
+
+# min
+task3_2026 <- ee_image_to_drive(
+  image = sentinel_evi_min_2026,
+  description = "sentinel_evi_min_mweya_2026",
+  folder = "EarthEngine_Downloads", 
+  region = aoi_ee,
+  scale = 10,
+  fileFormat = "GeoTIFF",
+  maxPixels = 1e9)
+
+task3_2026$start()
+
+# sd
+task4_2026 <- ee_image_to_drive(
+  image = sentinel_evi_std_2026,
+  description = "sentinel_evi_std_mweya_2026",
+  folder = "EarthEngine_Downloads", 
+  region = aoi_ee,
+  scale = 10,
+  fileFormat = "GeoTIFF",
+  maxPixels = 1e9)
+
+task4_2026$start()
+
+# check status (run this periodically)
+task_2026$status() 
+task2_2026$status()
+task3_2026$status()
+task4_2026$status()
+
+```
+
+### Download EVI files for 2026 dry season, save to R, visualise
+
+```{r download and visualise}
+# download the files which were sent to google drive
+# then upload to R
+sentinel_evi_mean_rast_2026 <- rast("C:/Users/kinyonga/Desktop/Leela/EVI/sentinel data 2026/sentinel_evi_mean_mweya_2026.tif")
+sentinel_evi_max_rast_2026 <- rast("C:/Users/kinyonga/Desktop/Leela/EVI/sentinel data 2026/sentinel_evi_max_mweya_2026.tif")
+sentinel_evi_min_rast_2026 <- rast("C:/Users/kinyonga/Desktop/Leela/EVI/sentinel data 2026/sentinel_evi_min_mweya_2026.tif")
+sentinel_evi_std_rast_2026 <- rast("C:/Users/kinyonga/Desktop/Leela/EVI/sentinel data 2026/sentinel_evi_std_mweya_2026.tif")
+
+# save to R
+writeRaster(sentinel_evi_mean_rast_2026, "sentinel_evi_mean_2026.tif", overwrite = TRUE)
+writeRaster(sentinel_evi_max_rast_2026, "sentinel_evi_max_2026.tif", overwrite = TRUE)
+writeRaster(sentinel_evi_min_rast_2026, "sentinel_evi_min_2026.tif", overwrite = TRUE)
+writeRaster(sentinel_evi_std_rast_2026, "sentinel_evi_std_2026.tif", overwrite = TRUE)
+
+# visualise
+par(mfrow = c(2, 2))
+plot(sentinel_evi_mean_rast_2026, main = "Mean EVI", col = hcl.colors(100, "Greens"))
+plot(sentinel_evi_max_rast_2026, main = "Max EVI", col = hcl.colors(100, "Greens"))
+plot(sentinel_evi_min_rast_2026, main = "Min EVI", col = hcl.colors(100, "Greens"))
+plot(sentinel_evi_std_rast_2026, main = "Std Dev EVI", col = hcl.colors(100, "Greens"))
+
+```
+
+## 2026 wet season EVI
+
+```{r obtain EVI 2026 wet season}
+# FOR MARCH 2026, VILLAGE CENTRE RAINY SEASON
+sentinel_evi_march_2026 <- ee$ImageCollection("COPERNICUS/S2_SR_HARMONIZED")$
+  filterDate(start_date_march_2026, end_date_march_2026)$
+  filterBounds(aoi_ee)$
+  filter(ee$Filter$lt("CLOUDY_PIXEL_PERCENTAGE", 20))$
+  map(function(img) {
+    nir  <- img$select("B8")$divide(10000)
+    red  <- img$select("B4")$divide(10000)
+    blue <- img$select("B2")$divide(10000)
+    
+    evi <- img$expression(
+      "2.5 * ((NIR - RED) / (NIR + 6 * RED - 7.5 * BLUE + 1))",
+      list(NIR = nir, RED = red, BLUE = blue))$rename("EVI")
+    
+    return(img$addBands(evi))
+  })$
+  select("EVI")
+
+# testing the above worked - should be an image collection
+print(sentinel_evi_march_2026)
+sentinel_evi_march_2026$size()$getInfo()
+
+# calculate temporal statistics
+sentinel_evi_mean_march_2026 <- sentinel_evi_march_2026$mean()$clip(aoi_ee)
+sentinel_evi_max_march_2026 <- sentinel_evi_march_2026$max()$clip(aoi_ee)
+sentinel_evi_min_march_2026 <- sentinel_evi_march_2026$min()$clip(aoi_ee)
+sentinel_evi_std_march_2026 <- sentinel_evi_march_2026$reduce(ee$Reducer$stdDev())$clip(aoi_ee)
+
+# can test this worked by looking at a map
+Map$centerObject(aoi_ee, zoom = 12)
+Map$addLayer(sentinel_evi_mean_march_2026, 
+             visParams = list(min = 0, max = 1, palette = c('red', 'yellow', 'green')),
+             name = "Mean EVI")
+
+```
+
+### Export data to Google Drive
+
+```{r export to Google Drive}
+
+# export to your Google Drive
+# mean
+task_march_2026 <- ee_image_to_drive(
+  image = sentinel_evi_mean_march_2026,
+  description = "sentinel_evi_mean_mweya_march_2026",
+  folder = "EarthEngine_Downloads",  # creates a folder in my Google Drive
+  region = aoi_ee,
+  scale = 10, # this is the resolution, make sure it matches Sentinel (10) vs MODIS (250)
+  fileFormat = "GeoTIFF",
+  maxPixels = 1e9)
+
+task_march_2026$start() # start the task
+
+# max
+task2_march_2026 <- ee_image_to_drive(
+  image = sentinel_evi_max_march_2026,
+  description = "sentinel_evi_max_mweya_march_2026",
+  folder = "EarthEngine_Downloads",  
+  region = aoi_ee,
+  scale = 10,
+  fileFormat = "GeoTIFF",
+  maxPixels = 1e9)
+
+task2_march_2026$start()
+
+# min
+task3_march_2026 <- ee_image_to_drive(
+  image = sentinel_evi_min_march_2026,
+  description = "sentinel_evi_min_mweya_march_2026",
+  folder = "EarthEngine_Downloads", 
+  region = aoi_ee,
+  scale = 10,
+  fileFormat = "GeoTIFF",
+  maxPixels = 1e9)
+
+task3_march_2026$start()
+
+# sd
+task4_march_2026 <- ee_image_to_drive(
+  image = sentinel_evi_std_march_2026,
+  description = "sentinel_evi_std_mweya_march_2026",
+  folder = "EarthEngine_Downloads", 
+  region = aoi_ee,
+  scale = 10,
+  fileFormat = "GeoTIFF",
+  maxPixels = 1e9)
+
+task4_march_2026$start()
+
+# check status (run this periodically)
+task_march_2026$status() 
+task2_march_2026$status()
+task3_march_2026$status()
+task4_march_2026$status()
+
+```
+
+### Download EVI files for 2026 wet season, save to R, visualise
+
+```{r download and visualise}
+# download the files which were sent to google drive
+# then upload to R
+sentinel_evi_mean_rast_march_2026 <- rast("C:/Users/kinyonga/Desktop/Leela/EVI/sentinel data march 2026/sentinel_evi_mean_mweya_march_2026.tif")
+sentinel_evi_max_rast_march_2026 <- rast("C:/Users/kinyonga/Desktop/Leela/EVI/sentinel data march 2026/sentinel_evi_max_mweya_march_2026.tif")
+sentinel_evi_min_rast_march_2026 <- rast("C:/Users/kinyonga/Desktop/Leela/EVI/sentinel data march 2026/sentinel_evi_min_mweya_march_2026.tif")
+sentinel_evi_std_rast_march_2026 <- rast("C:/Users/kinyonga/Desktop/Leela/EVI/sentinel data march 2026/sentinel_evi_std_mweya_march_2026.tif")
+
+# save to R
+writeRaster(sentinel_evi_mean_rast_march_2026, "sentinel_evi_mean_march_2026.tif", overwrite = TRUE)
+writeRaster(sentinel_evi_max_rast_march_2026, "sentinel_evi_max_march_2026.tif", overwrite = TRUE)
+writeRaster(sentinel_evi_min_rast_march_2026, "sentinel_evi_min_march_2026.tif", overwrite = TRUE)
+writeRaster(sentinel_evi_std_rast_march_2026, "sentinel_evi_std_march_2026.tif", overwrite = TRUE)
+
+# visualise
+par(mfrow = c(2, 2))
+plot(sentinel_evi_mean_rast_march_2026, main = "Mean EVI", col = hcl.colors(100, "Greens"))
+plot(sentinel_evi_max_rast_march_2026, main = "Max EVI", col = hcl.colors(100, "Greens"))
+plot(sentinel_evi_min_rast_march_2026, main = "Min EVI", col = hcl.colors(100, "Greens"))
+plot(sentinel_evi_std_rast_march_2026, main = "Std Dev EVI", col = hcl.colors(100, "Greens"))
+
+```
+
+# Create the water mask
+
+```{r water mask}
+# mask out water using OSM polygon shapefile from QGIS
+# doing this instead of using NDWI as simpler
+
+# load your OSM water polygon
+osm_water <- st_read("C:/Users/kinyonga/Desktop/Leela/GIS/QGIS/warthogs_QENP/Uganda_water_layer.shp") %>%
+  st_transform(crs = 4326)  # match your UTM projection
+
+# check it loaded
+plot(st_geometry(osm_water), main = "OSM Water Layer", col = "lightblue")
+
+# convert to terra vector format (needed for masking)
+water_vect <- vect(osm_water)
+
+# mask all rasters - this sets water pixels to NA
+# 2025 wet season
+sentinel_evi_mean_rast_2025 <- mask(sentinel_evi_mean_rast_2025, water_vect, inverse = TRUE)
+sentinel_evi_max_rast_2025  <- mask(sentinel_evi_max_rast_2025,  water_vect, inverse = TRUE)
+sentinel_evi_min_rast_2025  <- mask(sentinel_evi_min_rast_2025,  water_vect, inverse = TRUE)
+sentinel_evi_std_rast_2025  <- mask(sentinel_evi_std_rast_2025,  water_vect, inverse = TRUE)
+
+# 2026 dry season
+sentinel_evi_mean_rast_2026 <- mask(sentinel_evi_mean_rast_2026, water_vect, inverse = TRUE)
+sentinel_evi_max_rast_2026  <- mask(sentinel_evi_max_rast_2026,  water_vect, inverse = TRUE)
+sentinel_evi_min_rast_2026  <- mask(sentinel_evi_min_rast_2026,  water_vect, inverse = TRUE)
+sentinel_evi_std_rast_2026  <- mask(sentinel_evi_std_rast_2026,  water_vect, inverse = TRUE)
+
+# March 2026
+sentinel_evi_mean_rast_march_2026 <- mask(sentinel_evi_mean_rast_march_2026, water_vect, inverse = TRUE)
+sentinel_evi_max_rast_march_2026  <- mask(sentinel_evi_max_rast_march_2026,  water_vect, inverse = TRUE)
+sentinel_evi_min_rast_march_2026  <- mask(sentinel_evi_min_rast_march_2026,  water_vect, inverse = TRUE)
+sentinel_evi_std_rast_march_2026  <- mask(sentinel_evi_std_rast_march_2026,  water_vect, inverse = TRUE)
+
+# check it worked - water areas should now appear grey/white (NA) not dark green
+par(mfrow = c(1, 2))
+plot(sentinel_evi_mean_rast_2025, 
+     main = "Mean EVI 2025 - Water Masked", 
+     col  = hcl.colors(100, "Greens"))
+
+```
+
+# Remove NAs from EVI rasters
+
+```{r removing NAs from EVI rasters}
+
+# Remove NAs from the raster (i.e. any areas the satellite missed, were too cloudy, etc
+# But because different time periods may have different NAs in different areas, need to extract all values, and then remove rows where any raster has NAs, rather than individually.
+
+# extract ALL values (keep NAs)
+sentinel_evi_2025_all <- values(sentinel_evi_mean_rast_2025)
+sentinel_evi_2026_all <- values(sentinel_evi_mean_rast_2026)
+sentinel_evi_march_2026_all <- values(sentinel_evi_mean_rast_march_2026)
+
+sentinel_evi_min_2025_all <- values(sentinel_evi_min_rast_2025)
+sentinel_evi_min_2026_all <- values(sentinel_evi_min_rast_2026)
+sentinel_evi_min_march_2026_all <- values(sentinel_evi_min_rast_march_2026)
+
+# check lengths - should have the same number of pixels (or whatever we're counting) 
+cat("With NAs included:\n")
+cat("2025 mean:", length(sentinel_evi_2025_all), "\n")
+cat("2026 mean:", length(sentinel_evi_2026_all), "\n")
+cat("March 2026 mean:", length(sentinel_evi_march_2026_all), "\n")
+
+# now remove rows where ANY raster has NA
+# MEANS
+sentinel_complete_cases <- complete.cases(
+  sentinel_evi_2025_all, 
+  sentinel_evi_2026_all, 
+  sentinel_evi_march_2026_all)
+
+sentinel_evi_2025_clean <- sentinel_evi_2025_all[sentinel_complete_cases]
+sentinel_evi_2026_clean <- sentinel_evi_2026_all[sentinel_complete_cases]
+sentinel_evi_march_2026_clean <- sentinel_evi_march_2026_all[sentinel_complete_cases]
+
+# MINS
+sentinel_complete_cases_mins <- complete.cases(
+  sentinel_evi_min_2025_all, 
+  sentinel_evi_min_2026_all, 
+  sentinel_evi_min_march_2026_all)
+
+sentinel_evi_min_2025_clean <- sentinel_evi_min_2025_all[sentinel_complete_cases_mins]
+sentinel_evi_min_2026_clean <- sentinel_evi_min_2026_all[sentinel_complete_cases_mins]
+sentinel_evi_min_march_2026_clean <- sentinel_evi_min_march_2026_all[sentinel_complete_cases_mins]
+
+# check
+cat("\nAfter removing NAs:\n")
+cat("2025 mean:", length(sentinel_evi_2025_clean), "\n")
+cat("2026 mean:", length(sentinel_evi_2026_clean), "\n")
+cat("March 2026 mean:", length(sentinel_evi_march_2026_clean), "\n")
+cat("All same length:", 
+    length(sentinel_evi_2025_clean) == length(sentinel_evi_2026_clean) & 
+      length(sentinel_evi_2026_clean) == length(sentinel_evi_march_2026_clean), "\n")
+
+# means in the different periods?
+cat("Mean EVI 2025:", mean(sentinel_evi_2025_clean), "\n") # cool so mean EVI in 2025 wet season was 1.61
+cat("Mean EVI 2026:", mean(sentinel_evi_2026_clean), "\n") # while in 2026 dry season was 0.23
+cat("Mean EVI March 2026:", mean(sentinel_evi_march_2026_clean), "\n") 
+
+cat("Mean change:", mean(sentinel_evi_2025_clean - sentinel_evi_2026_clean), "\n") 
+cat("Mean change:", mean(sentinel_evi_march_2026_clean - sentinel_evi_2026_clean), "\n") # +0.179
+cat("Mean change:", mean(sentinel_evi_2025_clean - sentinel_evi_march_2026_clean), "\n") 
+# March 2026 very slightly greener than May/June 2025
+
+# for minimums
+cat("Min EVI 2025:", mean(sentinel_evi_min_2025_clean), "\n") # cool so mean EVI in 2025 wet season was 1.61
+cat("Min EVI 2026:", mean(sentinel_evi_min_2026_clean), "\n") # while in 2026 dry season was 0.23
+cat("Min EVI March 2026:", mean(sentinel_evi_min_march_2026_clean), "\n") 
+
+cat("Min change:", mean(sentinel_evi_min_2025_clean - sentinel_evi_min_2026_clean), "\n") 
+cat("Min change:", mean(sentinel_evi_min_march_2026_clean - sentinel_evi_min_2026_clean), "\n") # +0.227
+cat("Min change:", mean(sentinel_evi_min_2025_clean - sentinel_evi_min_march_2026_clean), "\n") 
+# March 2026 very slightly greener than May/June 2025
+
+```
+
+# Get village centre and hexagons
+
+## Bring in hexagon polygon from QGIS
+
+```{r add hexagons}
+# QGIS hexagon grid
+# 50m diameter checked in QGIS
+hex_grid_50 <- st_read("C:/Users/kinyonga/Documents/hexagon_grid_geom.shp") # 50m diameter hexagons
+hex_grid_100 <- st_read("C:/Users/kinyonga/Documents/hexagon_grid_100m.shp") # 100m diameter hexagons
+
+# rename columns
+names(hex_grid_100)[names(hex_grid_100) == 'id'] <- 'hex_id'
+names(hex_grid_50)[names(hex_grid_50) == 'id'] <- 'hex_id'
+
+# transform to UTM for distance calculations
+hex_grid_100_utm <- st_transform(hex_grid_100, crs = 32735)
+hex_grid_50_utm <- st_transform(hex_grid_50, crs = 32735)
+
+# check
+cat("Number of hexagons:", nrow(hex_grid_100_utm), "\n")
+cat("CRS:", st_crs(hex_grid_100_utm)$input, "\n")
+
+# check
+cat("Number of hexagons:", nrow(hex_grid_50_utm), "\n")
+cat("CRS:", st_crs(hex_grid_50_utm)$input, "\n")
+
+```
+
+## Get distance from village centre
+
+```{r distances from village centre}
+# CRS = 32735 for 35S Uganda Mweya
+
+# get village centre coordinates
+# from QGIS: village centre x = 29.8996833916 and y = -0.1917388245
+centroid_coords <- data.frame(
+  lon = 29.8996833916,  
+  lat = -0.1917388245)
+
+centroid_sf <- st_as_sf(centroid_coords, coords = c("lon", "lat"), crs = 4326) # st = spatial type
+centroid_utm <- st_transform(centroid_sf, crs = 32735) # this is the UTM code - transform 4326 to UTM so can deal with distance calculations
+
+# transform aoi_sf to UTM for spatial calculations
+aoi_utm <- st_transform(aoi_sf, crs = 32735)
+plot(aoi_utm, main = "Study Area: Mweya Peninsula - UTM")
+
+```
+
+## Distances to hexagons
+
+```{r hexagon distances}
+
+# calculate distance from each hexagon to the centroid
+hex_centroids <- st_centroid(hex_grid_100_utm)
+distances <- st_distance(hex_centroids, centroid_utm)
+
+# add distance from centroid to each hexagon
+hex_grid_100_utm <- hex_grid_100_utm %>%
+  mutate(
+    distance_centroid_m = as.numeric(
+      st_distance(st_centroid(.), centroid_utm) # replace where original code had 'geometry' with .
+    ),
+    distance_category = cut( # add distance categories as well as continuous
+      distance_centroid_m,
+      breaks = c(0, 250, 500, 750, 1000, 1500, Inf),
+      labels = c("0-250m", "250-500m", "500-750m", "750-1000m", "1000-1500m", ">1500m")
+    ),
+    # calculate the area - all hexagons should be equal
+    # this is to a) double check and b) report hexagon size
+    area_m2 = as.numeric(st_area(.)),
+    area_ha = area_m2 / 10000)
+
+```
+
+## EVI to hexagons
+
+```{r assign EVI to hexagons}
+
+# EVI for 2025 
+# MEAN
+hex_evi_2025 <- terra::extract(
+  sentinel_evi_mean_rast_2025,  
+  vect(hex_grid_100_utm),
+  fun = mean,
+  na.rm = TRUE)
+
+# MIN
+hex_evi_min_2025 <- terra::extract(
+  sentinel_evi_min_rast_2025,  
+  vect(hex_grid_100_utm),
+  fun = mean,
+  na.rm = TRUE)
+
+# EVI for 2026
+# MEAN
+hex_evi_2026 <- terra::extract(
+  sentinel_evi_mean_rast_2026,  
+  vect(hex_grid_100_utm),
+  fun = mean,
+  na.rm = TRUE)
+
+# MIN
+hex_evi_min_2026 <- terra::extract(
+  sentinel_evi_min_rast_2026,  
+  vect(hex_grid_100_utm),
+  fun = mean,
+  na.rm = TRUE)
+
+# EVI for MARCH 2026
+# MEAN
+hex_evi_march_2026 <- terra::extract(
+  sentinel_evi_mean_rast_march_2026,  
+  vect(hex_grid_100_utm),
+  fun = mean,
+  na.rm = TRUE)
+
+# MIN
+hex_evi_min_march_2026 <- terra::extract(
+  sentinel_evi_min_rast_march_2026,  
+  vect(hex_grid_100_utm),
+  fun = mean,
+  na.rm = TRUE)
+
+# add EVI info to the hexagon grid
+hex_grid_100_utm$evi_wet_2025 <- hex_evi_2025[, 2]
+hex_grid_100_utm$evi_dry_2026 <- hex_evi_2026[, 2]
+hex_grid_100_utm$evi_wet_2026 <- hex_evi_march_2026[, 2]
+
+hex_grid_100_utm$evi_wet_min_2025 <- hex_evi_min_2025[, 2]
+hex_grid_100_utm$evi_dry_min_2026 <- hex_evi_min_2026[, 2]
+hex_grid_100_utm$evi_wet_min_2026 <- hex_evi_min_march_2026[, 2]
+
+```
+
+# Ground-truth data points
+
+```{r ground-truthing information}
+
+groundtruth_points <- st_read("C:/Users/kinyonga/Desktop/Leela/GIS/QGIS/warthogs_QENP/ground-truthing.shp") %>%
+  st_transform(crs = 32735)  # match your UTM projection
+
+# Check it loaded correctly and has a veg_type column
+print(head(groundtruth_points))
+table(groundtruth_points$type)  # should show 30 grass, 30 dense
+
+# get EVI rasters 
+# transforming to UTM to match your hex grid
+evi_mean_utm_2025 <- project(sentinel_evi_mean_rast_2025, "EPSG:32735")
+evi_min_utm_2025  <- project(sentinel_evi_min_rast_2025,  "EPSG:32735")
+
+evi_mean_utm_march_2026 <- project(sentinel_evi_mean_rast_march_2026, "EPSG:32735")
+evi_min_utm_march_2026 <- project(sentinel_evi_min_rast_march_2026, "EPSG:32735")
+
+evi_mean_utm_2026 <- project(sentinel_evi_mean_rast_2026, "EPSG:32735")
+evi_min_utm_2026 <- project(sentinel_evi_min_rast_2026, "EPSG:32735")
+
+# extract EVI at each reference point 
+# buffer = 15m averages across a small area around each point to smooth GPS error
+groundtruth_points$evi_mean_2025 <- terra::extract(evi_mean_utm_2025, vect(groundtruth_points), buffer = 15, fun = mean)[, 2]
+groundtruth_points$evi_min_2025  <- terra::extract(evi_min_utm_2025,  vect(groundtruth_points), buffer = 15, fun = mean)[, 2]
+
+groundtruth_points$evi_mean_march_2026 <- terra::extract(evi_mean_utm_march_2026, vect(groundtruth_points), buffer = 15, fun = mean)[, 2]
+groundtruth_points$evi_min_march_2026  <- terra::extract(evi_min_utm_march_2026,  vect(groundtruth_points), buffer = 15, fun = mean)[, 2]
+
+groundtruth_points$evi_mean_2026 <- terra::extract(evi_mean_utm_2026, vect(groundtruth_points), buffer = 15, fun = mean)[, 2]
+groundtruth_points$evi_min_2026  <- terra::extract(evi_min_utm_2026,  vect(groundtruth_points), buffer = 15, fun = mean)[, 2]
+
+# quick check
+groundtruth_points %>%
+  st_drop_geometry() %>%
+  group_by(type) %>%
+  summarise(
+    n            = n(),
+    mean_EVI_2025     = round(mean(evi_mean_2025, na.rm = TRUE), 3),
+    mean_min_EVI_2025 = round(mean(evi_min_2025,  na.rm = TRUE), 3),
+    mean_EVI_2026     = round(mean(evi_mean_2026, na.rm = TRUE), 3),
+    mean_min_EVI_2026 = round(mean(evi_min_2026,  na.rm = TRUE), 3),
+    mean_EVI_march_march_2026     = round(mean(evi_mean_march_2026, na.rm = TRUE), 3),
+    mean_min_EVI_march_2026 = round(mean(evi_min_march_2026,  na.rm = TRUE), 3),
+#    sd_EVI       = round(sd(evi_mean,   na.rm = TRUE), 3)
+  )
+
+```
+
+## Visualise how ground-truth points correspond to EVI
+
+```{r}
+
+# boxplot of EVI by vegetation type
+# shows whether grass and dense vegetation have clearly different EVI values
+ggplot(groundtruth_points %>% st_drop_geometry(),
+       aes(x = type, y = evi_mean_2025, fill = type)) +
+  geom_boxplot(alpha = 0.7, outlier.shape = 21) +
+  geom_jitter(width = 0.15, size = 2, alpha = 0.6) +
+  scale_fill_manual(values = c("grass" = "#d4e157", "bush" = "#2e7d32")) +
+  labs(
+    title = "EVI at Known Vegetation Types - Mweya Peninsula",
+    x     = "Vegetation Type",
+    y     = "Mean EVI (Sentinel-2, 2025 wet season)"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(legend.position = "none")
+
+# what to look for:
+# grass should cluster around 0.15 - 0.30 ### need a reference for this!!!! 
+# dense vegetation should cluster around 0.40 - 0.65
+
+# Map of groundtruth reference points on EVI raster 
+# convert raster to dataframe for ggplot
+evi_mean_wgs84 <- project(sentinel_evi_mean_rast_2025, "EPSG:4326")
+evi_df_wgs84   <- as.data.frame(evi_mean_wgs84, xy = TRUE) %>%
+  rename(EVI = 3) %>%
+  filter(!is.na(EVI))
+
+groundtruth_wgs84 <- st_transform(groundtruth_points, 4326)
+
+ggplot() +
+  geom_raster(data = evi_df_wgs84, aes(x = x, y = y, fill = EVI)) +
+  scale_fill_gradientn(
+    colours  = c("#8B4513", "#FFFF00", "#90EE90", "#006400"),
+    values   = scales::rescale(c(0, 0.2, 0.4, 0.7)),
+    name     = "Mean EVI",
+    limits   = c(0, 0.7),
+    na.value = "grey80") +
+  geom_sf(data = groundtruth_wgs84, aes(colour = type, shape = type), size = 3) +
+  scale_colour_manual(values = c("grass" = "blue", "bush" = "red")) +
+  scale_shape_manual(values  = c("grass" = 17,       "bush" = 16)) +
+  labs(
+    title  = "Ground-truth Points on Mean EVI (Mweya 2025)",
+    colour = "Veg Type",
+    shape  = "Veg Type") +
+  theme_minimal()
+
+# what to look for:
+# yellow triangles (grass) should sit on pale/mid-green areas of the raster
+# red circles (dense) should sit on dark green areas of the raster
+
+```
+
+# Warthogs to hexagons
+
+```{r warthogs to hexagons}
+### adding in the warthogs to the hexagons using the polygon locations
+
+qgis_hex <- read.csv("C:/Users/kinyonga/Desktop/Leela/EVI/FIDs and distance/qgis_hex.csv", header = T, stringsAsFactors = F)
+# write.csv(qgis_hex, "qgis_hex_original.csv")
+
+qgis_hex <- qgis_hex %>%
+  mutate(
+      # combine overlapping routes
+  #    location_specific = case_when(
+   #     location_specific == "Channel Track" ~ "Kabatoro Road and Channel Track",
+    #    location_specific == "Kabatoro Road" ~ "Kabatoro Road and Channel Track",
+     #   location_specific == "Channel Track and Kabatoro Road" ~ "Kabatoro Road and Channel Track",
+      #  TRUE ~ location_specific),
+  date = dmy(date),  
+  month = month(date),
+  year = year(date),
+  season = case_when(
+  month %in% c(3, 5, 6) ~ "Wet",
+  month %in% c(1, 2) ~ "Dry"))
+
+warthog_coords <- qgis_hex %>%
+  filter(!is.na(lon) & !is.na(lat)) %>%  # only rows with coordinates
+  filter(any_hogs == "some")  # only rows with warthogs
+
+# convert to spatial
+warthog_sf <- st_as_sf(
+  warthog_coords,
+  coords = c("lon", "lat"),
+  crs = 4326)
+
+warthog_utm <- st_transform(warthog_sf, crs = 32735) # transform to UTM
+warthog_hex <- st_join(warthog_utm, hex_grid_100_utm, join = st_within) # assign hexagons
+
+cat("Warthog observations with hex_id:", sum(!is.na(warthog_hex$hex_id)), "\n")
+
+# create total warthogs and mean warthogs across all dates, not per date
+warthog_hex_summary <- warthog_hex %>%   
+  st_drop_geometry() %>%
+  filter(!is.na(hex_id)) %>%
+  group_by(hex_id) %>%
+  summarise(
+    total_warthogs   = n(),
+    mean_warthogs    = n() / n_distinct(daten),
+    .groups = "drop")
+
+```
+
+## Survey routes – get visible hexagons only
+
+```{r hexagons from visibility polgyon}
+
+# load route polygons - the hexagons will be fitted inside these
+kabatoro_route <- st_read("C:/Users/kinyonga/Desktop/Leela/GIS/QGIS/warthogs_QENP/warthog_survey/warthogs_2026/kabotoro route polygon.shp") %>%
+  st_transform(32735) %>%
+  mutate(location_specific = "Kabatoro Road") %>%
+  select(location_specific) 
+
+channel_route <- st_read("C:/Users/kinyonga/Desktop/Leela/GIS/QGIS/warthogs_QENP/warthog_survey/warthogs_2026/channel route polygon.shp") %>%
+  st_transform(32735) %>%
+  mutate(location_specific = "Channel Track") %>%
+  select(location_specific) 
+
+lower_peninsula_route <- st_read("C:/Users/kinyonga/Desktop/Leela/GIS/QGIS/warthogs_QENP/warthog_survey/warthogs_2026/lower peninsula route polygon.shp") %>%
+  st_transform(32735) %>%
+  mutate(location_specific = "Lower Peninsula") %>%
+  select(location_specific) 
+
+upper_peninsula_route <- st_read("C:/Users/kinyonga/Desktop/Leela/GIS/QGIS/warthogs_QENP/warthog_survey/warthogs_2026/upper peninsula route NO VILLAGE polygon.shp") %>%
+  st_transform(32735) %>%
+  mutate(location_specific = "Upper Peninsula") %>%
+  select(location_specific) 
+
+village_route <- st_read("C:/Users/kinyonga/Desktop/Leela/GIS/QGIS/warthogs_QENP/warthog_survey/warthogs_2026/village route polygon.shp") %>%
+  st_transform(32735) %>%
+  mutate(location_specific = "Village") %>%
+  select(location_specific) 
+
+# channel_kabatoro_route <- st_read("C:/Users/kinyonga/Desktop/Leela/GIS/QGIS/warthogs_QENP/warthog_survey/warthogs_2026/kabotoro and channel track polygon.shp") %>%
+#  st_transform(32735) %>%
+#  mutate(location_specific = "Channel Track and Kabatoro Road") %>%
+#  select(location_specific) 
+
+# combine all routes so it's one area
+all_routes <- rbind(
+ kabatoro_route, # do not remove these, as it will drop hexagons on days these were driven separately
+ channel_route, 
+  lower_peninsula_route,
+  upper_peninsula_route,
+  village_route
+#  channel_kabatoro_route # - remove this if using "location specific"
+ # because I went through the jointly surveyed areas and put the name of the specific area in
+)
+
+# check
+cat("Routes loaded:\n")
+table(all_routes$location_specific)
+
+# check everything in right place on the map
+ggplot() +
+  geom_sf(data = aoi_utm, fill = NA, color = "black", size = 1) +
+  geom_sf(data = all_routes, aes(fill = location_specific), alpha = 0.3) +
+  scale_fill_brewer(palette = "Set1", name = "Route") +
+  labs(title = "Survey Route Polygons") +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+
+# assign hexagons to the survey routes based on the polygon 
+route_buffers <- all_routes
+
+# spatial join of hexagons on each route
+hex_by_location_polygon <- st_join(
+  hex_grid_100_utm,
+  route_buffers %>% select(location_specific),
+  join = st_intersects
+) %>%
+  st_drop_geometry() %>%
+  filter(!is.na(location_specific)) %>% # remove hexagons which are outside any route (eg the royal circuit point)
+  distinct(hex_id, location_specific)
+
+# check hexagon counts per location
+hex_by_location_polygon %>%
+  count(location_specific) %>%
+  arrange(desc(n)) %>%
+  print()
+
+```
+
+## Check for duplicate hexagons on the routes
+
+```{r duplicate routes}
+
+### check for duplication
+hex_location_check <- st_join(
+  hex_grid_100_utm,
+  all_routes %>% select(location_specific),
+  join = st_intersects
+) %>%
+  st_drop_geometry() %>%
+  filter(!is.na(location_specific)) %>%
+  count(hex_id, location_specific)
+
+# Check if any hex_id appears more than once
+duplication <- hex_location_check %>%
+  group_by(hex_id) %>%
+  filter(n() > 1) %>%
+  arrange(hex_id)
+
+if(nrow(duplication) > 0) {
+  cat("WARNING: These hexagons belong to multiple routes:\n")
+  print(duplication)
+} else {
+  cat("Good news: No hexagons are duplicated across routes\n")
+}
+
+
+```
+
+## Removing spatial overlap between route polygons
+
+```{r remove polygon spatial overlap}
+# earlier routes take priority
+# priority order: Village > Lower Peninsula > Upper Peninsula > Channel Track > Kabatoro Road
+
+# dissolve all routes into one union first, then use st_difference 
+
+kabatoro_clean <- kabatoro_route %>%
+  st_difference(st_union(channel_route))
+
+channel_clean <- channel_route %>%
+  st_difference(st_union(lower_peninsula_route))
+
+lower_clean <- lower_peninsula_route %>%
+  st_difference(st_union(village_route))
+
+upper_clean <- upper_peninsula_route %>%
+  st_difference(st_union(lower_peninsula_route)) %>%
+  st_difference(st_union(village_route))
+
+# village_route wins everywhere - no subtraction needed
+all_routes <- rbind(
+  kabatoro_clean,
+  channel_clean,
+  lower_clean,
+  upper_clean,
+  village_route
+)
+
+# check again for duplicates 
+hex_location_check <- st_join(
+  hex_grid_100_utm,
+  all_routes %>% select(location_specific),
+  join = st_intersects
+) %>%
+  st_drop_geometry() %>%
+  filter(!is.na(location_specific)) %>%
+  group_by(hex_id) %>%
+  filter(n() > 1)
+
+cat("Remaining duplicated hexagons:", nrow(hex_location_check), "\n")
+
+# Plot: all routes + highlight duplicated hexagons
+# Get the hex_ids for duplicated hexagons
+duplicated_hex_ids <- hex_location_check$hex_id
+
+# Create a dataset of duplicated hexagons
+duplicated_hexagons_sf <- hex_grid_100_utm %>%
+  filter(hex_id %in% duplicated_hex_ids)
+
+ggplot() +
+  # Draw all routes with light fill
+  geom_sf(data = all_routes, aes(fill = location_specific), 
+          alpha = 0.2, color = "grey50", size = 0.5) +
+  # Highlight duplicated hexagons in red
+  geom_sf(data = duplicated_hexagons_sf, 
+          fill = "red", color = "darkred", alpha = 0.7, size = 1) +
+  # Single hexagons in grey
+  geom_sf(data = hex_grid_100_utm %>% 
+            filter(!hex_id %in% duplicated_hex_ids), 
+          fill = NA, color = "grey80", size = 0.3) +
+  scale_fill_brewer(palette = "Set1", name = "Route") +
+  labs(
+    title = "Duplicated Hexagons (in red) Across Survey Routes",
+    fill = "Route"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+
+# there are still some duplicates, but that's because the area of the hexagon itself overlaps multiple routes
+# to fix this, assign it to one route or another based on which polygon its centroid falls in
+
+# create hexagon centroid
+hex_centroids_utm <- st_centroid(hex_grid_100_utm)
+
+# join them accordingly 
+hex_by_location_polygon <- st_join(
+  hex_centroids_utm,
+  all_routes %>% select(location_specific),
+  join = st_within
+) %>%
+  st_drop_geometry() %>%
+  filter(!is.na(location_specific)) %>%
+  distinct(hex_id, location_specific)
+
+# check again 
+duplicated_hex_ids <- hex_by_location_polygon %>%
+  group_by(hex_id) %>%
+  filter(n() > 1) %>%
+  pull(hex_id) %>%
+  unique()
+
+cat("Remaining duplicated hexagons:", length(duplicated_hex_ids), "\n")
+
+ggplot() +
+  geom_sf(data = hex_grid_100_utm %>% filter(hex_id %in% duplicated_hex_ids),
+          fill = "red", colour = "darkred", alpha = 0.8) +
+  geom_sf(data = all_routes, fill = NA, colour = "black", linewidth = 0.8) +
+  labs(title = paste("Duplicated hexagons:", length(duplicated_hex_ids)),
+       subtitle = "Red = assigned to more than one route") +
+  theme_minimal()
+
+# looks fine!
+
+```
+
+# Merging the data back together
+
+```{r merging back together}
+
+all_survey_dates <- qgis_hex %>%
+  select(date, daten, AM_PM, location_specific, location_general, month, year, season, any_hogs) %>%
+  distinct() %>%  # remove any duplicate date-location combinations
+  mutate(
+    has_warthogs = (any_hogs == "some") # creates a new TRUE/FALSE column according to whether hogs seen
+  ) %>%
+  arrange(date)
+
+# left join to bring the hexagons in with the season etc data
+all_surveyed_combos <- all_survey_dates %>%
+  left_join(hex_by_location_polygon, by = "location_specific") %>%  
+  distinct(hex_id, daten, season, year, location_specific, location_general)
+
+# check number of hexagon-date combos
+cat("\nHexagon-date combinations created:", nrow(all_surveyed_combos), "\n")
+
+# create a list of warthog counts per hexagon per date
+actual_warthog_counts <- warthog_hex %>%
+  st_drop_geometry() %>%
+  filter(!is.na(hex_id)) %>%
+  count(hex_id, daten, name = "warthog_count")
+
+# adding mean and total warthogs per hexagon (across all dates, not per date)
+hex_grid_100_utm <- hex_grid_100_utm %>%
+  left_join(warthog_hex_summary, by = "hex_id")
+
+# merge and fill the zeroes
+hex_date_data_complete <- all_surveyed_combos %>%
+  left_join(actual_warthog_counts, by = c("hex_id", "daten")) %>%
+  mutate(warthog_count = replace_na(warthog_count, 0)) %>% # fill with zeros where NA
+  left_join(
+    hex_grid_100_utm %>% 
+      st_drop_geometry() %>%
+      select(hex_id, distance_centroid_m, area_ha, 
+             evi_wet_2025, evi_dry_2026, evi_wet_2026, 
+             evi_wet_min_2025, evi_dry_min_2026, evi_wet_min_2026, 
+             total_warthogs, mean_warthogs),
+    by = "hex_id") %>%
+  mutate(
+    mean_evi = case_when(
+      year == 2025 & season == "Wet" ~ evi_wet_2025,
+      year == 2026 & season == "Dry" ~ evi_dry_2026,
+      year == 2026 & season == "Wet" ~ evi_wet_2026),
+    min_evi = case_when(
+      year == 2025 & season == "Wet" ~ evi_wet_min_2025,
+      year == 2026 & season == "Dry" ~ evi_dry_min_2026,
+      year == 2026 & season == "Wet" ~ evi_wet_min_2026),
+    scale_min_evi = as.numeric(scale(min_evi)), # scale
+    scale_evi = as.numeric(scale(mean_evi)),
+    scale_dist = as.numeric(scale(distance_centroid_m))) %>%
+  filter(!is.na(mean_evi))
+
+# check number of hexagons with zero hog sightings at each date and location
+zero_day_check_new <- hex_date_data_complete %>%
+  group_by(daten, location_specific) %>%
+  summarise(
+    date = first(as.Date(daten, origin = "1900-01-01")), # daten format
+    total_warthogs = sum(warthog_count),
+    n_hexagons = n(),
+    .groups = "drop") %>%
+  mutate(is_zero_day = (total_warthogs == 0)) %>%
+  arrange(date)
+
+zero_day_check_new %>%
+  filter(is_zero_day) %>%
+  select(date, location_specific, n_hexagons) %>%
+  print()
+
+# check the data
+cat("Total observations:", nrow(hex_date_data_complete), "\n")
+cat("Zero observations:", sum(hex_date_data_complete$warthog_count == 0), "\n")
+cat("Percent zeros:", 100 * mean(hex_date_data_complete$warthog_count == 0), "%\n")
+
+```
+
+# For offset: get number of surveys for each route
+
+```{r number of surveys for offset}
+### then we need to offset because of unequal drive numbers
+# so create column for number of surveys 
+
+# survey effort/hexagon
+hex_date_data_complete <- hex_date_data_complete %>%
+  group_by(hex_id) %>%
+  mutate(
+    n_surveys_this_hex = n_distinct(daten), # how many times was THIS hexagon surveyed?
+        log_surveys = log(n_surveys_this_hex)   # log of survey effort (for offset)
+  ) %>%
+  ungroup()
+
+# check survey effort variation by location
+hex_date_data_complete %>%
+  group_by(location_specific) %>%
+  summarise(
+    mean_surveys = mean(n_surveys_this_hex),
+    min_surveys = min(n_surveys_this_hex),
+    max_surveys = max(n_surveys_this_hex),
+    .groups = "drop"
+  ) %>%
+  print()
+
+```
+
+## Sense-check
+
+```{r sense check}
+
+# how many warthog observations?
+cat("Total warthog observations:", nrow(warthog_hex), "\n")
+
+# how many with hex ID correctly assigned? (should match the above)
+cat("Warthogs with hex_id:", sum(!is.na(warthog_hex$hex_id)), "\n")
+
+# where are warthogs?
+warthog_hex %>%
+  st_drop_geometry() %>%
+  filter(!is.na(hex_id)) %>%
+  count(location_specific) %>%
+  arrange(desc(n)) %>%
+  print()
+
+# how many unique hexagons with hogs?
+cat("\nUnique hexagons with warthogs:", 
+    n_distinct(warthog_hex$hex_id[!is.na(warthog_hex$hex_id)]), "\n")
+
+# date range of hog sightings?
+warthog_hex %>%
+  st_drop_geometry() %>%
+  filter(!is.na(hex_id)) %>%
+  summarise(
+    min_date = min(daten, na.rm = TRUE),
+    max_date = max(daten, na.rm = TRUE)
+  ) %>%
+  mutate(
+    min_date = as.Date(min_date, origin = "1900-01-01"),
+    max_date = as.Date(max_date, origin = "1900-01-01")
+  ) %>%
+  print()
+
+# survey dates by location
+unique_surveys <- qgis_hex %>%
+  distinct(date, location_specific) %>%
+  arrange(location_specific, date)
+
+unique_surveys_df <- as.data.frame(unique_surveys)
+print(unique_surveys_df)
+
+```
+
+## Make numeric/factor
+
+```{r make numeric or factor}
+
+# make numeric/factor
+hex_date_data_complete$warthog_count <- as.numeric (hex_date_data_complete$warthog_count)
+hex_date_data_complete$season <- as.factor (hex_date_data_complete$season)
+hex_date_data_complete$scale_dist <- as.numeric (hex_date_data_complete$scale_dist)
+hex_date_data_complete$scale_min_evi <- as.numeric (hex_date_data_complete$scale_min_evi)
+
+# save dataset
+write.csv(hex_date_data_complete, "hexagon_evi_data.csv")
+
+```
+
+# Model: warthog numbers against EVI, season, distance
+
+```{r running the model}
+
+#    offset(log_surveys) 
+# min or mean evi? 
+# min evi would be looking at the lowest-evi option the warthogs have... 
+# for low evi areas in the wet season, that would be grass; in the dry season, that would be dry ground
+# for high evi areas, that should be bushes in both seasons
+hexagon_offset <- glmmTMB(warthog_count ~ scale_evi * season * scale_dist + offset(log_surveys) + (1 | daten),
+                             data = hex_date_data_complete,
+                             family = poisson(link = "log"))
+summary(hexagon_offset)
+# evi*distance is sig
+# season*distance is sig 
+# evi*season is not sig
+
+# version without scaled values for the plot
+hexagon_offset_unscaled <- glmmTMB(warthog_count ~ min_evi * season * distance_centroid_m +  offset(log_surveys) + (1 | daten),
+                          data = hex_date_data_complete,
+                          family = poisson(link = "log"))
+summary(hexagon_offset_unscaled)
+
+```
+
+# Load FID and cleaning event data
+
+*Warthog sightings were already loaded above in the EVI analysis.*
+
+```{r load in FIDs and cleaning data}
+# cleaning events
+clean_location <- read.csv("C:/Users/kinyonga/Desktop/Leela/EVI/FIDs and distance/cleaning locations.csv", header = T, stringsAsFactors = F)
+
+# cleaning events distance from centroid
+clean_distance <- read.csv("C:/Users/kinyonga/Desktop/Leela/EVI/FIDs and distance/cleaning_distances.csv", header = T, stringsAsFactors = F)
+
+# FIDs
+fids <- read.csv("C:/Users/kinyonga/Desktop/Leela/EVI/FIDs and distance/warthog_fids_for_analysis.csv", header = T, stringsAsFactors = F)
+
+# 1B home range with difference from OSM water layer in QGIS
+mongoose_range_difference <- read_sf("C:/Users/kinyonga/Desktop/Leela/GIS/QGIS/warthogs_QENP/warthog_survey/routes/1B_homerange_difference.shp") 
+
+```
+
+# Cleaning data
+
+```{r cleaning data}
+# merge cleaning location + distance files 
+clean_dist <- merge(clean_location, clean_distance, by = "video_name", all.x = TRUE)
+names(clean_dist)[names(clean_dist) == 'x'] <- 'lon'
+names(clean_dist)[names(clean_dist) == 'y'] <- 'lat'
+
+# convert to spatial data
+clean_sf <- st_as_sf(clean_dist, coords = c("lon", "lat"), crs = 4326) # projection
+clean_utm <- st_transform(clean_sf, crs = 32735) # UTM
+
+# join to hexagons using spatial join
+clean_hex <- st_join(clean_utm, hex_grid_100_utm, join = st_within)
+
+# get number of cleaning events per hexagon
+hex_cleaning_summary <- clean_hex %>%
+  st_drop_geometry() %>%
+  filter(!is.na(hex_id)) %>%
+  group_by(hex_id) %>%
+  summarise(
+    n_cleaning_events = n(),
+    .groups = "drop")
+
+cat("Total cleaning events assigned to hexagons:", sum(hex_cleaning_summary$n_cleaning_events), "\n")
+
+```
+
+# FID data
+
+```{r FID data}
+# rename columns
+names(fids)[names(fids) == 'x'] <- 'lon'
+names(fids)[names(fids) == 'y'] <- 'lat'
+
+# filter to just the "warthog location" point_type
+fids_warthog <- fids[fids$point_type == "warthog location", ]
+
+# fids already has centre_distance; convert to spatial
+fids_sf <- st_as_sf(fids_warthog, coords = c("lon", "lat"), crs = 4326)
+fids_utm <- st_transform(fids_sf, crs = 32735)
+
+# join to hexagons
+fids_hex <- st_join(fids_utm, hex_grid_100_utm, join = st_within)
+
+# mean FID and count per hexagon
+hex_fid_summary <- fids_hex %>%
+  st_drop_geometry() %>%
+  filter(!is.na(hex_id)) %>%
+  group_by(hex_id) %>%
+  summarise(
+    n_fid_events   = n(),
+    mean_fid       = mean(centre_distance, na.rm = TRUE),
+    median_fid     = median(centre_distance, na.rm = TRUE),
+    .groups = "drop")
+
+cat("Total FID measurements assigned to hexagons:", sum(hex_fid_summary$n_fid_events), "\n")
+
+```
+
+# Join FIDs and cleaning to hexagons
+
+```{r join to hex}
+
+hex_combined <- hex_grid_100_utm %>%
+  left_join(hex_cleaning_summary, by = "hex_id") %>%
+  left_join(hex_fid_summary,      by = "hex_id") %>%
+  mutate(   # replace NAs with 0 for hexagons with no observations
+    n_cleaning_events = replace_na(n_cleaning_events, 0),
+    n_fid_events     = replace_na(n_fid_events,     0)) 
+
+# FIDs should remain NA where there are no FIDs because it was not a score of zero
+
+```
+
+# Restrict analysis to where cleaning happened
+
+```{r cleaning within 1B range}
+
+# restrict cleaning hexagons to those within the 1B home range polygon
+# use the shapefile of 1B's range and no water
+
+hex_combined_restricted <- hex_combined %>%
+  filter(st_intersects(., mongoose_range_difference, sparse = FALSE)[,1])
+cat("Hexagons in cleaning area:", nrow(hex_combined_restricted), "\n")
+
+# visualize
+ggplot() +
+  geom_sf(data = aoi_utm, fill = NA, color = "black") +
+  geom_sf(data = mongoose_range_difference, fill = "yellow", alpha = 0.2, color = "orange", size = 1) +
+ # geom_sf(data = hex_combined, fill = "gray10", color = "gray70", size = 0.1) +
+  geom_sf(data = hex_combined_restricted, fill = "lightblue", color = "blue", size = 0.3) +
+  labs(title = "Hexagons Restricted to Cleaning Area") +
+  theme_minimal()
+
+```
+
+## Visualise variables on a map
+
+```{r visualise maps}
+
+# Warthog sightings
+p1 <- ggplot(hex_combined_restricted) +
+  geom_sf(aes(fill = total_warthogs), colour = NA) +
+  scale_fill_viridis_c(option = "plasma", name = "Warthog\nsightings",
+                       na.value = "grey90") +
+  labs(title = "Warthog sightings per hexagon") +
+  theme_minimal()
+
+# Cleaning events
+p2 <- ggplot(hex_combined_restricted) +
+  geom_sf(aes(fill = n_cleaning_events), colour = NA) +
+  scale_fill_viridis_c(option = "viridis", name = "Cleaning\nevents",
+                       na.value = "grey90") +
+  labs(title = "Cleaning events per hexagon") +
+  theme_minimal()
+
+# Mean FID
+p3 <- ggplot(hex_combined_restricted) +
+  geom_sf(aes(fill = mean_fid), colour = NA) +
+  scale_fill_viridis_c(option = "mako", name = "Mean FID\n(m)",
+                       na.value = "grey90") +
+  labs(title = "Mean FID per hexagon") +
+  theme_minimal()
+
+# Cleaning events overlaid on warthog density
+p4 <- ggplot(hex_combined_restricted) +
+  geom_sf(aes(fill = mean_warthogs), colour = NA) + # warthogs
+  scale_fill_viridis_c(option = "plasma", name = "Mean\nwarthogs/survey",
+                       na.value = "grey90") +
+  geom_sf(data = clean_utm, colour = "white", size = 1.5, alpha = 0.7) + # cleaning
+  labs(title = "Warthog density + cleaning locations") +
+  theme_minimal()
+
+# print all four maps together
+(p1 | p2) / (p3 | p4)
+
+```
+
+# Nearest neighbour FIDs to empty hexagons
+
+```{r nn FIDs}
+# assign FIDs to empty hexagons, based on nearest neighbour hexagon FID
+
+# get hexagons with FIDs measured
+hex_with_fid <- hex_combined_restricted %>%
+  filter(!is.na(mean_fid))
+
+# hexagons without FIDs
+hex_without_fid <- hex_combined_restricted %>%
+  filter(is.na(mean_fid))
+
+# find nearest hexagon with FID for each hexagon without
+nearest_idx <- st_nearest_feature(hex_without_fid, hex_with_fid) # spatially gets the nearest data
+
+# assign the FID from nearest neighbour
+hex_without_fid$mean_fid_nn <- hex_with_fid$mean_fid[nearest_idx] # mean of nearest neighbour FIDs
+hex_without_fid$fid_distance <- as.numeric( 
+  st_distance(hex_without_fid, hex_with_fid[nearest_idx, ], by_element = TRUE))
+
+# combine the data back together
+hex_combined_filled <- hex_combined_restricted %>%
+  left_join(
+    hex_without_fid %>% 
+      st_drop_geometry() %>% 
+      dplyr::select(hex_id, mean_fid_nn, fid_distance),
+    by = "hex_id"
+  ) %>%
+  mutate(
+    mean_fid_final = ifelse(is.na(mean_fid), mean_fid_nn, mean_fid),
+    fid_source = ifelse(is.na(mean_fid), "nearest_neighbour", "measured")) # column to indicate where the FID is from
+# ie whether a measured FID or assigned as a mean from nearest neighbour
+
+# check howm many of each
+cat("Hexagons with measured FIDs:", sum(hex_combined_filled$fid_source == "measured"), "\n")
+cat("Hexagons with assigned FIDs:", sum(hex_combined_filled$fid_source == "nearest_neighbour"), "\n")
+cat("Mean distance to nearest FID:", 
+    mean(hex_combined_filled$fid_distance[hex_combined_filled$fid_source == "nearest_neighbour"], na.rm = TRUE), "m\n")
+
+# update hex_data - joins in hex_combined_filled which has the nn FID info 
+hex_data <- hex_combined_restricted %>%
+  st_drop_geometry() %>%
+  #  filter(total_warthogs > 0 | n_cleaning_events > 0) %>%
+  # the above blanked line removes hexagons with 0 hogs or 0 cleaning events
+  mutate(
+    scale_warthogs = as.numeric(scale(total_warthogs)),
+    scale_dist     = as.numeric(scale(distance_centroid_m)))
+
+hex_data_final <- hex_data %>%
+  left_join(
+    hex_combined_filled %>% st_drop_geometry() %>% dplyr::select(hex_id, mean_fid_final, fid_source),
+    by = "hex_id")
+
+```
+
+## Tidy up NAs
+
+```{r tidy NAs}
+
+# NA warthogs = 0 warthogs
+hex_data_final$total_warthogs[is.na(hex_data_final$total_warthogs)] <- 0
+hex_data_final$mean_warthogs[is.na(hex_data_final$mean_warthogs)] <- 0
+hex_data_final$scale_warthogs[is.na(hex_data_final$scale_warthogs)] <- 0
+
+# checking
+cat("Total hexagons in mongoose range:", nrow(hex_data_final), "\n")
+cat("Hexagons with warthogs:", sum(hex_data_final$total_warthogs > 0), "\n")
+cat("Hexagons with cleaning:", sum(hex_data_final$n_cleaning_events > 0), "\n")
+cat("Hexagons with FIDs:", sum(!is.na(hex_data_final$mean_fid)), "\n")
+
+```
+
+# Model: cleaning \~ FID + warthog numbers
+
+```{r cleaning model}
+
+# with assigned FID nearest neighbours (ie mean_fid_final, not mean_fid)
+# mean_warthogs here is mean for that hexagon across all dates (total = total across all dates)
+# using mean because want to think about average encounter likelihood
+model_final <- glmmTMB(n_cleaning_events ~ mean_warthogs + mean_fid_final, # (1 | hex_id),
+            family = nbinom2,
+            data = hex_data_final)
+summary(model_final)
+
+# we don't want offset(n_survey_dates) because that's for warthog numbers: looking at effects on cleaning events, not on W surveys
+# not including hex_id because the point is variation in hexagons
+# negative binomial deals with zeros and skewed count data
+
+# get R2 values for the model
+library(MuMIn)
+r.squaredGLMM(model_final)
+# variation explained by *both* variables = 0.33
+
+```
+
+# Model: FID \~ distance
+
+```{r FID model}
+
+# removes NAs (glmmTMB cannot deal)
+# distance scale
+fid_data <- hex_data_final %>%
+  filter(!is.na(mean_fid)) %>% 
+  mutate(scale_dist = as.numeric(scale(distance_centroid_m)))
+
+# is FID correlated with distance from village?
+# gaussian for continuous data
+# account for FID source because autocorrelated with nearest neighbour assignment 
+fid_distance_model <- glmmTMB(mean_fid_final ~ distance_centroid_m + (1 | fid_source),
+                              family = gaussian(),
+                              data = fid_data)
+summary(fid_distance_model) 
+
+# diagnostics of normality, linearity, homoscedasticity
+library(DHARMa)
+sim_res <- simulateResiduals(fid_distance_model)
+plot(sim_res)
+# looks ok I think! 
+# want points to be close to the line on the QQ plot 
+# want straight lines in the plot on the right 
+# there is some deviation but DHARMa runs significants tests and returns non significant for all here (n.s.)
+
+```
+
+# Plot: basic trends
+
+```{r basic plots}
+
+par(mfrow = c(1, 1))
+
+hex_data_no_zeros <- hex_data_final %>%
+  filter(n_cleaning_events > 0)
+
+# cleaning ~ hog numbers
+par(bty = "L", mar = c(6, 6, 6, 6))
+lm_cleaning_numbers <- lm (n_cleaning_events ~ mean_warthogs, data = hex_data_final)
+plot(n_cleaning_events ~ mean_warthogs, data = hex_data_final, pch=19, col = "blue",
+     xlab = "Warthogs", ylab="Cleaning events", cex.lab = 1)
+abline(lm_cleaning_numbers)
+
+# cleaning ~ fid
+par(bty = "L", mar = c(6, 6, 6, 6))
+lm_cleaning_fids <- lm (n_cleaning_events ~ mean_fid_final, data = hex_data_final)
+plot(n_cleaning_events ~ mean_fid_final, data = hex_data_final, pch=19,
+     xlab = "Mean FID (m)", ylab="Cleaning events", cex.lab = 1)
+abline(lm_cleaning_fids)
+
+# cleaning ~ distance
+par(bty = "L", mar = c(6, 6, 6, 6))
+lm_cleaning_distance <- lm (n_cleaning_events ~ distance_centroid_m, data = hex_data_no_zeros)
+plot(n_cleaning_events ~ distance_centroid_m, data = hex_data_no_zeros, pch=19,
+     xlab = "Distance (m))", ylab="Cleaning events per hexagon", cex.lab = 1)
+abline(lm_cleaning_distance)
+
+# warthogs ~ distance
+par(bty = "L", mar = c(6, 6, 6, 6))
+lm_warthogs_distance <- lm (mean_warthogs ~ distance_centroid_m  , data = hex_data_final)
+plot(mean_warthogs ~ distance_centroid_m  , data = hex_data_final, pch=19,
+     xlab = "Distance (m)", ylab="Mean FID (m)", cex.lab = 1)
+abline(lm_warthogs_distance)
+
+# fids ~ distance
+par(bty = "L", mar = c(6, 6, 6, 6))
+lm_fids_distance <- lm (mean_fid ~ distance_centroid_m  , data = hex_data_final)
+plot(mean_fid ~ distance_centroid_m  , data = hex_data_final, pch=19,
+     xlab = "Distance (m)", ylab="Mean FID (m)", cex.lab = 1)
+abline(lm_fids_distance)
+
+```
+
+# Plot: interactive map view of everything
+
+```{r map view}
+
+library(mapview)
+
+# transform everything to WGS84
+mongoose_wgs84 <- st_transform(mongoose_range_difference, 4326)
+clean_wgs84 <- st_transform(clean_utm, 4326)
+warthog_wgs84 <- st_transform(warthog_hex %>% filter(!is.na(hex_id)), 4326)
+village_wgs84 <- st_transform(centroid_utm, 4326)
+
+# view map style options
+leaflet::providers
+
+# Esri.WorldImagery - satellite image
+# OpenStreetMap
+# CartoDB.Positron - light background
+# CartoDB.DarkMatter - dark background
+# OpenTopoMap - topographic
+# Stadia.StamenTerrainBackground - background, no names
+# Stadia.StamenTerrain - with names
+
+# OpenStreetMap.HOT - looks cool
+
+# some below seemingly don't open on closer zooms?
+# Esri.WorldPhysical
+# Thunderforest.OpenCycleMap
+
+# interactive map
+mapview(mongoose_wgs84, 
+        alpha.regions = 0.3, 
+        col.regions = "palegreen",
+        color = "darkgreen",
+        lwd = 2,
+        layer.name = "Mongoose Home Range (95%)",
+        map.types = "OpenStreetMap.HOT") +   # map style
+  mapview(clean_wgs84,
+          col.regions = "yellow",
+          cex = 4,
+          layer.name = "Cleaning Events") +
+  mapview(village_wgs84,
+          col.regions = "red",
+          cex = 8,
+          layer.name = "Village Centre") +
+  mapview(warthog_wgs84,
+          col.regions = "lightblue",
+          cex = 3,
+          alpha = 0.5,
+          layer.name = "Warthog Sightings")
+
+```
+
+# Plot: cleaning in ranges
+
+```{r map ranges}
+
+library(ggspatial)
+
+# make sure everything is in the same CRS for plotting
+mongoose_range_wgs84 <- st_transform(mongoose_range_difference, 32735)
+clean_wgs84 <- st_transform(clean_utm, 32735)
+fids_wgs84 <- st_transform(fids_utm, 32735)
+warthog_points_wgs84 <- warthog_hex %>%
+  st_transform(32735)
+
+# see types of map available in annotation_map_tile(type = ....)
+rosm::osm.types()
+
+ggplot() +
+  # base map
+#  geom_sf(data = kml_data, fill = "lightgray", color = "black") +
+ # use OSM map instead
+  annotation_map_tile(type = "hotstyle", zoom = 15) + # or try type = "cartolight"
+  
+  # mongoose home range - fill mapped to pack id
+  geom_sf(data = mongoose_95_land, 
+          aes(fill = id), alpha = 0.4, # fill according to home range
+          colour = "black", linewidth = 0.3) +
+  scale_fill_paletteer_d("ggthemes::wsj_colors6") +
+  
+  # warthog sightings
+ # geom_sf(data = warthog_points_wgs84,
+ #         fill = "#85e1cf", colour = "darkgreen", size = 2, 
+ #         alpha = 0.5, shape = 21) +
+  
+  # cleaning events as points
+  geom_sf(data = clean_wgs84, 
+          fill = "#f8e496", colour = "#f8e496", alpha = 0.7, shape = 16) +
+  scale_size_continuous(name = "Cleaning\ndistance (m)", range = c(1, 5)) +
+  
+  coord_sf(xlim = x_range, ylim = y_range, crs = 4326) +
+  labs(fill = "Pack ID",
+       x = "Longitude", y = "Latitude",
+  caption = "Cleaning events with mongoose home ranges",
+       fill = "Pack ID", x = "Longitude", y = "Latitude") +
+  theme_minimal() +
+  theme(plot.caption = element_text(hjust = 0.4, size = 15),
+        plot.caption.position = "plot")
+
+```

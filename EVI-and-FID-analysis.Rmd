@@ -1,0 +1,227 @@
+---
+title: "EVI and FIDs"
+author: "Leela Channer"
+date: "2026-06-15"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE)
+```
+ 
+# Load packages
+ 
+```{r load packages}
+
+library(rgee)
+library(sf)
+library(terra)
+library(tidyverse)
+library(stars)
+library(future)
+library(rlang)
+library(geojsonio)
+library(reticulate)
+
+```
+
+# Load Earth Engine
+```{r load Earth Engine}
+# on first use
+# reticulate::py_install("earthengine-api", pip = TRUE)
+
+reticulate::py_require(c("earthengine-api"))
+ee_Initialize(drive = TRUE)
+
+# need to allow access to the Google Earth Engine
+ee_Authenticate() # redo as authentication expires
+# ee_Initialize(project = 'mweya-evi', drive = TRUE)
+
+# ee_clean_user_credentials() # if it's playing up
+# ee$Authenticate(auth_mode='notebook') # if still crashing, try this
+
+
+```
+
+# Mweya coordinates
+```{r Mweya coordinates}
+
+mweya_coords <- data.frame(
+  lon = c(29.922, 30.002, 29.987, 29.967, 29.955, 29.928, 29.904, 29.907, 29.888, 29.869, 29.922),
+  lat = c(-0.129, -0.155, -0.172, -0.171, -0.188, -0.178, -0.185, -0.197, -0.209, -0.203, -0.129))
+
+```
+
+## Mweya coordinates to spatial object
+```{r coordinates to spatial object}
+
+# converts the coordinates to spatial object
+aoi_sf <- mweya_coords %>%
+  st_as_sf(coords = c("lon", "lat"), crs = 4326) %>% # make sure this CRS is correct for the area
+  st_combine() %>%
+  st_cast("POLYGON")
+
+# convert to GEE geometry
+aoi_ee <- sf_as_ee(aoi_sf)
+
+# visualize area - really important to look before you do any downloading
+plot(aoi_sf, main = "Study Area: Mweya Peninsula")
+
+# add the coordinates as labels to the map, to make sure they're all in the right place
+text(
+  mweya_coords$lon,
+  mweya_coords$lat,
+  labels = paste0(
+    round(mweya_coords$lon, 3), ", ",
+    round(mweya_coords$lat, 3)
+  ),
+  pos = 4,     # position of text (4 = right of point)
+  cex = 0.7,   # text size
+  col = "red")
+
+# add points to the map as well
+points(
+  mweya_coords$lon,
+  mweya_coords$lat,
+  pch = 16,
+  col = "red")
+
+# define analysis periods for when you want the EVI data
+start_date_2025 <- "2025-05-01" 
+end_date_2025 <- "2025-06-30" 
+
+start_date_2026 <- "2026-01-01" 
+end_date_2026 <- "2026-02-12" 
+
+start_date_march_2026 <- "2026-02-25" 
+end_date_march_2026 <- "2026-03-18" 
+
+```
+
+# Enhanced Vegetation Index
+## Using Copernicus Sentinel-2
+
+### EVI for 2025 (wet season)
+```{r obtain EVI data}
+
+# obtain the EVI data
+sentinel_evi_2025 <- ee$ImageCollection("COPERNICUS/S2_SR_HARMONIZED")$
+  filterDate(start_date_2025, end_date_2025)$
+  filterBounds(aoi_ee)$
+  filter(ee$Filter$lt("CLOUDY_PIXEL_PERCENTAGE", 20))$
+  map(function(img) {
+    nir  <- img$select("B8")$divide(10000)
+    red  <- img$select("B4")$divide(10000)
+    blue <- img$select("B2")$divide(10000)
+    
+    evi <- img$expression(
+      "2.5 * ((NIR - RED) / (NIR + 6 * RED - 7.5 * BLUE + 1))",
+      list(NIR = nir, RED = red, BLUE = blue))$rename("EVI")
+    
+    return(img$addBands(evi))
+  })$
+  select("EVI")
+
+# testing the above worked 
+print(sentinel_evi_2025) # should return image collection
+sentinel_evi_2025$size()$getInfo() # show number of images being used
+
+# calculate temporal statistics
+sentinel_evi_mean_2025 <- sentinel_evi_2025$mean()$clip(aoi_ee)
+sentinel_evi_max_2025 <- sentinel_evi_2025$max()$clip(aoi_ee)
+sentinel_evi_min_2025 <- sentinel_evi_2025$min()$clip(aoi_ee)
+sentinel_evi_std_2025 <- sentinel_evi_2025$reduce(ee$Reducer$stdDev())$clip(aoi_ee)
+
+# can test this worked by looking at a map
+Map$centerObject(aoi_ee, zoom = 12)
+Map$addLayer(sentinel_evi_mean_2025, 
+             visParams = list(min = 0, max = 1, palette = c('red', 'yellow', 'green')),
+             name = "Mean EVI")
+
+```
+
+#### Export data to Google Drive
+```{r export to Google Drive}
+
+# export to Google Drive
+# mean
+task_2025 <- ee_image_to_drive(
+  image = sentinel_evi_mean_2025,
+  description = "sentinel_evi_mean_mweya_2025",
+  folder = "EarthEngine_Downloads",  # creates a folder in my Google Drive
+  region = aoi_ee,
+  scale = 10, # this is the resolution, make sure it matches Sentinel (10) vs MODIS (250)
+  fileFormat = "GeoTIFF",
+  maxPixels = 1e9)
+
+task_2025$start() # start the task
+
+# max
+task2_2025 <- ee_image_to_drive(
+  image = sentinel_evi_max_2025,
+  description = "sentinel_evi_max_mweya_2025",
+  folder = "EarthEngine_Downloads",  
+  region = aoi_ee,
+  scale = 10,
+  fileFormat = "GeoTIFF",
+  maxPixels = 1e9)
+
+task2_2025$start()
+
+# min
+task3_2025 <- ee_image_to_drive(
+  image = sentinel_evi_min_2025,
+  description = "sentinel_evi_min_mweya_2025",
+  folder = "EarthEngine_Downloads", 
+  region = aoi_ee,
+  scale = 10,
+  fileFormat = "GeoTIFF",
+  maxPixels = 1e9)
+
+task3_2025$start()
+
+# sd
+task4_2025 <- ee_image_to_drive(
+  image = sentinel_evi_std_2025,
+  description = "sentinel_evi_std_mweya_2025",
+  folder = "EarthEngine_Downloads", 
+  region = aoi_ee,
+  scale = 10,
+  fileFormat = "GeoTIFF",
+  maxPixels = 1e9)
+
+task4_2025$start()
+
+# check status (run this periodically)
+task_2025$status() 
+task2_2025$status()
+task3_2025$status()
+task4_2025$status()
+
+```
+
+### Download EVI files for 2025, save to R, visualise
+```{r download 2025 EVI files}
+
+# download the files which were sent to google drive
+# then upload to R
+sentinel_evi_mean_rast_2025 <- rast("C:/Users/kinyonga/Desktop/Leela/EVI/sentinel data 2025/sentinel_evi_mean_mweya_2025.tif")
+sentinel_evi_max_rast_2025 <- rast("C:/Users/kinyonga/Desktop/Leela/EVI/sentinel data 2025/sentinel_evi_max_mweya_2025.tif")
+sentinel_evi_min_rast_2025 <- rast("C:/Users/kinyonga/Desktop/Leela/EVI/sentinel data 2025/sentinel_evi_min_mweya_2025.tif")
+sentinel_evi_std_rast_2025 <- rast("C:/Users/kinyonga/Desktop/Leela/EVI/sentinel data 2025/sentinel_evi_std_mweya_2025.tif")
+
+# save to R
+writeRaster(sentinel_evi_mean_rast_2025, "sentinel_evi_mean_2025.tif", overwrite = TRUE)
+writeRaster(sentinel_evi_max_rast_2025, "sentinel_evi_max_2025.tif", overwrite = TRUE)
+writeRaster(sentinel_evi_min_rast_2025, "sentinel_evi_min_2025.tif", overwrite = TRUE)
+writeRaster(sentinel_evi_std_rast_2025, "sentinel_evi_std_2025.tif", overwrite = TRUE)
+
+# visualise
+par(mfrow = c(2, 2))
+plot(sentinel_evi_mean_rast_2025, main = "Mean EVI", col = hcl.colors(100, "Greens"))
+plot(sentinel_evi_max_rast_2025, main = "Max EVI", col = hcl.colors(100, "Greens"))
+plot(sentinel_evi_min_rast_2025, main = "Min EVI", col = hcl.colors(100, "Greens"))
+plot(sentinel_evi_std_rast_2025, main = "Std Dev EVI", col = hcl.colors(100, "Greens"))
+
+```
+
